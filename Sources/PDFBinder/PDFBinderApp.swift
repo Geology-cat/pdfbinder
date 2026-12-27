@@ -3,7 +3,14 @@ import SwiftUI
 /// アプリのエントリーポイント
 @main
 struct PDFBinderApp: App {
-    @StateObject private var viewModel = MergeListViewModel()
+    @StateObject private var viewModel: MergeListViewModel
+    @StateObject private var updater: AppUpdater
+
+    init() {
+        let viewModel = MergeListViewModel()
+        _viewModel = StateObject(wrappedValue: viewModel)
+        _updater = StateObject(wrappedValue: AppUpdater(viewModel: viewModel))
+    }
 
     var body: some Scene {
         WindowGroup("PDF結合") {
@@ -12,6 +19,13 @@ struct PDFBinderApp: App {
         }
         .defaultSize(width: 1080, height: 680)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("アップデートを確認…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("ファイルを開く…") {
                     viewModel.presentOpenPanel()

@@ -10,16 +10,17 @@ macOSネイティブ（SwiftUI + PDFKit）の「画像・PDF結合アプリ」�
 - 画像ページの「A4に収める／原寸」切替を実装
 - 書き出し完了通知と「Finderで表示」を実装
 - 「ファイルを開く…」（⌘O）と「PDFを作成…」（⌘S）を実装
-- PDFKit処理を直列キューへ集約
+- PDFKit処理をプレビュー用と書き出し用の2本の直列キューへ集約
 - 混在PDF・画像、順序、A4、原寸、自然順ソートの自動テストを追加
 - 1回の操作で追加した複数ファイルを名前の昇順で自動整列
 - 画像ページの初期値を「原寸」に変更
 - PDF結合・書き出しのページ単位進捗ウインドウを実装
 - 読み込んだファイルを一括で取り除く「すべてクリア」をツールバーへ追加
 - ソートメニューで現在選択中の項目へチェックマークを表示
-- ImageIOで画像を2048px以内へ縮小する高速プレビューを実装（書き出しは原寸品質）
-- プレビュー用1ページPDFのLRUキャッシュと協調キャンセルを実装
-- 書き出し開始時のプレビュー停止と、同一内容の完成PDFデータ再利用を実装
+- 表示中のページだけを2048px以内へ縮小して読み込むプレビューを実装（書き出しは原寸品質）
+- 画像の直接埋め込みと並列可逆圧縮による書き出しを実装（2026-12-27）
+- 完成PDFの部品をファイル単位で保持し、並べ替え後も再利用
+- Sparkle 2による自動更新と、公開用スクリプト `scripts/release.sh` を追加（2026-12-27）
 - Intel Mac／Apple Silicon両対応のUniversal `.app` ビルドを実装
 - Info.plist、アプリアイコン、アドホック署名、起動確認まで完了
 
@@ -55,9 +56,16 @@ Sources/PDFBinder/
 ├── ViewModels/
 │   └── MergeListViewModel.swift    # 唯一のViewModel。リスト管理・プレビュー生成・書き出し
 ├── Services/
-│   ├── PDFComposer.swift           # PDF合成ロジック（純粋関数的なenum）
+│   ├── PDFComposer.swift           # プレビュー合成・書き出しの窓口とPDFKitによる従来方式
+│   ├── ExportEngine.swift          # 完成PDFの部品の作成・保持・再利用
+│   ├── EmbeddedImage.swift         # 画像を再描画せずに埋め込める形へ変換
+│   ├── ParallelDeflate.swift       # 可逆圧縮（zlib）の並列化
+│   ├── PDFKitBase.swift            # PDFKitの出力を組み替え可能な部品として読み取る
+│   ├── PDFAssembler.swift          # 部品を指定順に並べて1つのPDFにし、保存する
+│   ├── PreviewImagePage.swift      # 表示時に画像を読むプレビュー用ページとLRUキャッシュ
 │   ├── PDFCompositionSupport.swift # 合成条件キー・キャンセルトークン・キャッシュ統計
-│   └── ThumbnailService.swift      # QuickLookによるサムネイル生成＋キャッシュ
+│   ├── ThumbnailService.swift      # QuickLookによるサムネイル生成＋キャッシュ
+│   └── AppUpdater.swift            # 新版の確認・更新（Sparkle）。書き出し中は再起動を待たせる
 └── Views/
     ├── ContentView.swift           # ルート。HSplitView（左リスト／右プレビュー）＋ツールバー
     ├── FileListPane.swift          # 左ペイン：一覧・行ビュー・D&D追加・空状態
@@ -67,9 +75,9 @@ Sources/PDFBinder/
 ### データフロー
 
 1. ファイル追加（`NSOpenPanel` または Finderからのドロップ）→ `SourceItem.make(from:)` で検証・生成
-2. `MergeListViewModel.items` の `didSet` → 300msデバウンス → ImageIOで2048px以内へ縮小・キャッシュ → `PDFComposer.composePreview` → `previewDocument` 更新
+2. `MergeListViewModel.items` の `didSet` → 40msデバウンス（初回は待たない）→ `PDFComposer.composePreview` → `previewDocument` 更新。画像の寸法だけを先に読み、画素は表示時に読む。並行して書き出しの部品を準備する
 3. 並び替えなどで条件が変わると、旧プレビューへ協調キャンセルを通知して不要なページ処理を停止
-4. 「PDFを作成」→ 旧プレビューを停止 → 原寸品質で合成・書き出し。同一条件の完成データがあれば再合成せず保存
+4. 「PDFを作成」→ 準備済みの部品を引き継ぎ、足りない分だけを作って保存
 
 ### 設計上の判断
 
@@ -77,11 +85,17 @@ Sources/PDFBinder/
 - **名前ソートは `localizedStandardCompare`**（Finderと同じ自然順。`2.png` < `10.png`）
 - **追加時の自動ソートは新しく追加したまとまりだけ**に適用し、既存ファイルの手動順序は維持
 - **画像プレビューは2048px上限**。元のページ寸法を維持し、完成PDFだけ原寸画像から生成する
-- **プレビューキャッシュはURL・サイズ・更新日時・画像モード・解像度がキー**。LRU方式で合計128MBまで保持する
-- **完成PDFキャッシュは合成条件が完全一致した直前の1件のみ**。256MBを超えるPDFはメモリ保護のため保持しない
-- **PDFKit処理は直列のまま協調キャンセル**し、書き出し開始時に不要なプレビューを早期終了する
+- **JPEGと透過なしPNGは圧縮データを無変換で埋め込む**。画質は劣化せず、EXIFの回転は配置行列で表す。EXIF・GPSなどのメタデータは埋め込まない
+- **HEICや透過PNGは全コアで可逆圧縮**する。HDR写真は16bitのまま保持する。同時に展開する量はメモリ量に応じて制限する
+- **PDFどうしの結合はPDFKitに任せる**。その出力の後ろへ画像を書き足し、ページ一覧だけを作り直すため、並べ替えでPDFKitの処理をやり直さない
+- **確実に扱えない入力は従来方式へ切り替える**（CMYK JPEG、複数画像を含むTIFF、壊れたJPEGなど）。`PDFKitBase` はPDFKitの出力専用で、任意のPDFを読むパーサーではない
+- **キャッシュのキーはパス・サイズ・更新日時・inode**。書き出しのたびに確認するため、追加後に変更されたファイルも最新の内容になる
+- **プレビュー画像のキャッシュはLRU方式で256MBまで**。圧縮済み画像が256MBを超えた分は一時ファイルへ退避する
+- **プレビューと書き出しは別々の直列キュー**で動き、互いに待たせない
 - **PDFページは `copy()` してから挿入**（元ドキュメントとの所有権問題を回避）
-- 画像は `PDFPage(image:)` でそのままページ化（画像サイズがそのままページサイズになる）
+- **自動更新はGitHub Releasesの最新リリースにある `appcast.xml` を読む**。最新リリースに `appcast.xml` がないと全利用者の更新確認が失敗するため、公開は必ず `scripts/release.sh` で行う
+- **更新の正当性はEdDSA署名で確認する**。アプリはアドホック署名で開発元を証明できないため、`Info.plist` の `SUPublicEDKey` と対になる秘密鍵が唯一の根拠になる。鍵とバンドルIDは変更しない
+- 画像のページ寸法は `NSImage.size`（解像度情報を反映したポイント数）に従う
 
 ## 3. 実装済み機能（動作確認レベル）
 
@@ -128,7 +142,7 @@ Sources/PDFBinder/
 
 ## 5. 既知の制約・注意点
 
-- **PDFKitのスレッド安全性**: `PDFDocument` の合成は `Task.detached` でバックグラウンド実行しているが、PDFKitは厳密にはスレッドセーフ保証がない。問題が出たら合成を直列キュー1本に集約すること
+- **PDFKitのスレッド安全性**: PDFKitは厳密にはスレッドセーフ保証がない。プレビュー用と書き出し用の直列キューは別々の `PDFDocument` だけを扱い、同じ文書を複数スレッドから触らない。この原則を崩さないこと（競合させる耐久試験226回で不一致なし、2026-12-27）
 - **Swift 6言語モードは未使用**（tools-version 5.10）。Strict concurrencyを有効にすると `PDFDocument`（non-Sendable）の受け渡しで警告が出るため、移行時は `@unchecked Sendable` ラッパー等の対応が必要
 - **同一ファイルの複数回追加は許容**する設計（`id: UUID` で区別）
 - `ThumbnailService` のキャッシュはURLキーの単純なDictionary。ファイル内容が変わっても更新されない

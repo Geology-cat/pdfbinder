@@ -14,14 +14,18 @@
     <string>jp.pdfbinder.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>ja</string>
+    </array>
     <key>CFBundleName</key>
     <string>PDFBinder</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.3</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
@@ -32,5 +36,15 @@
     <string>Copyright © 2026 PDFBinder.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUFeedURL</key>
+    <string>https://github.com/Geology-cat/pdfbinder/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>FC+GmvHKzAQzO1NSPZck1RdARSfX6Ah7n89eLl+cu+I=</string>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
 </dict>
 </plist>

@@ -35,6 +35,18 @@ struct SourceItem: Identifiable, Hashable, Sendable {
         ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)
     }
 
+    /// 複数のURLを並列に調べる。結果はurlsと同じ順番で返す
+    static func make(from urls: [URL]) -> [SourceItem?] {
+        var items = [SourceItem?](repeating: nil, count: urls.count)
+        items.withUnsafeMutableBufferPointer { buffer in
+            let output = UncheckedBox(buffer)
+            DispatchQueue.concurrentPerform(iterations: urls.count) { index in
+                output.value[index] = make(from: urls[index])
+            }
+        }
+        return items
+    }
+
     /// URLからSourceItemを生成する。対応していない形式の場合はnilを返す
     static func make(from url: URL) -> SourceItem? {
         let keys: Set<URLResourceKey> = [.contentTypeKey, .fileSizeKey, .contentModificationDateKey]

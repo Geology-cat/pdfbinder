@@ -53,14 +53,11 @@ final class MergeListViewModel: ObservableObject {
     /// 現在表示しているプレビューの合成条件
     private var previewDocumentKey: PDFCompositionKey?
 
-    /// プレビュー確定後に原寸品質の完成PDFを事前準備するタスク
+    /// 原寸品質の完成PDFを事前準備するタスク
     private var exportPreparationTask: Task<Void, Never>?
 
     /// 完成PDFの事前準備へキャンセル要求を伝えるトークン
     private var exportPreparationCancellationToken: PDFCompositionCancellationToken?
-
-    /// 現在事前準備している完成PDFの合成条件
-    private var exportPreparationKey: PDFCompositionKey?
 
     /// 結合後の合計ページ数
     var totalPageCount: Int {
@@ -75,8 +72,8 @@ final class MergeListViewModel: ObservableObject {
         var skipped: [String] = []
         let wasEmpty = items.isEmpty
 
-        for url in urls {
-            if let item = SourceItem.make(from: url) {
+        for (url, item) in zip(urls, SourceItem.make(from: urls)) {
+            if let item {
                 added.append(item)
             } else {
                 skipped.append(url.lastPathComponent)
@@ -144,7 +141,10 @@ final class MergeListViewModel: ObservableObject {
 
     // MARK: - プレビュー
 
-    /// items変更後に300msデバウンスしてプレビューを再生成する
+    /// 連続した変更をまとめるための待ち時間
+    private static let previewDebounce = Duration.milliseconds(40)
+
+    /// items変更後にプレビューを再生成し、並行して書き出しの準備を始める
     private func schedulePreviewUpdate() {
         cancelPreviewGeneration()
         cancelExportPreparation()
@@ -167,7 +167,10 @@ final class MergeListViewModel: ObservableObject {
 
         previewTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(300))
+                // 最初の表示はまとめる相手がないので待たない
+                if self?.previewDocument != nil {
+                    try await Task.sleep(for: Self.previewDebounce)
+                }
             } catch {
                 return
             }
@@ -178,6 +181,7 @@ final class MergeListViewModel: ObservableObject {
             }
 
             self.isGeneratingPreview = true
+            self.startExportPreparation(items: snapshot, imagePageMode: imagePageMode)
             let document = await Task.detached(priority: .userInitiated) {
                 PDFComposer.composePreview(
                     items: snapshot,
@@ -198,11 +202,6 @@ final class MergeListViewModel: ObservableObject {
             }
             self.previewDocument = document
             self.previewDocumentKey = compositionKey
-            self.startExportPreparation(
-                items: snapshot,
-                imagePageMode: imagePageMode,
-                compositionKey: compositionKey
-            )
         }
     }
 
@@ -218,14 +217,12 @@ final class MergeListViewModel: ObservableObject {
     /// 原寸品質の完成PDFを低優先度で事前準備する
     private func startExportPreparation(
         items: [SourceItem],
-        imagePageMode: ImagePageMode,
-        compositionKey: PDFCompositionKey
+        imagePageMode: ImagePageMode
     ) {
         cancelExportPreparation()
 
         let cancellationToken = PDFCompositionCancellationToken()
         exportPreparationCancellationToken = cancellationToken
-        exportPreparationKey = compositionKey
 
         let workerTask = Task.detached(priority: .utility) {
             PDFComposer.prepareExportCache(
@@ -242,7 +239,6 @@ final class MergeListViewModel: ObservableObject {
             }
             self.exportPreparationTask = nil
             self.exportPreparationCancellationToken = nil
-            self.exportPreparationKey = nil
         }
     }
 
@@ -252,7 +248,6 @@ final class MergeListViewModel: ObservableObject {
         exportPreparationTask = nil
         exportPreparationCancellationToken?.cancel()
         exportPreparationCancellationToken = nil
-        exportPreparationKey = nil
     }
 
     /// 現在のファイル順・内容・画像モードを表す合成条件
@@ -278,10 +273,8 @@ final class MergeListViewModel: ObservableObject {
         cancelPreviewGeneration()
         let snapshot = items
         let imagePageMode = imagePageMode
-        let exportKey = PDFCompositionKey(items: snapshot, imagePageMode: imagePageMode)
-        if exportPreparationKey != exportKey {
-            cancelExportPreparation()
-        }
+        // 準備の途中でも、できあがった部品は書き出しに引き継がれる。
+        cancelExportPreparation()
         exportProgress = .preparing(totalPages: totalPageCount)
         isExporting = true
         Task { [weak self] in

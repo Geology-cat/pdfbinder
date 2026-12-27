@@ -54,68 +54,24 @@ enum PDFComposer {
     /// Retina表示でも十分なプレビュー解像度。書き出しには適用しない
     static let previewImageMaximumPixelSize = 2048
 
-    /// PDFKitへの同時アクセスを避けるため、合成処理を1本のキューに集約する
-    private static let compositionQueue = DispatchQueue(label: "jp.pdfbinder.composition")
+    /// プレビューの合成を1本のキューに集約する。書き出しの準備とは互いに待たせない
+    private static let previewQueue = DispatchQueue(label: "jp.pdfbinder.preview", qos: .userInitiated)
 
-    /// プレビュー用1ページPDFのLRUキャッシュ
-    private static var previewPageCache: [PreviewPageCacheKey: PreviewPageCacheEntry] = [:]
-    private static var previewCacheAccessOrder: [PreviewPageCacheKey] = []
-    private static var previewCacheCost = 0
-    private static let previewCacheCostLimit = 128 * 1_024 * 1_024
-
-    /// 直前に作成した完成PDF。巨大ファイルによるメモリ圧迫を避けるため1件だけ保持する
-    private static var exportCache: ExportCacheEntry?
-    private static let exportCacheCostLimit = 256 * 1_024 * 1_024
-    private static let exportPreparationInputCostLimit = 512 * 1_024 * 1_024
-
-    /// キャッシュの利用状況
-    private static var previewCacheHits = 0
-    private static var previewCacheMisses = 0
-    private static var exportCacheHits = 0
-    private static var exportCacheMisses = 0
-
-    /// 画像ページ生成の用途
-    private enum ImagePurpose {
-        case fullQuality
-        case preview(maximumPixelSize: Int)
-    }
-
-    /// プレビューキャッシュのキー
-    private struct PreviewPageCacheKey: Hashable {
-        let url: URL
-        let fileSize: Int
-        let modifiedAt: Date
-        let imagePageMode: ImagePageMode
-        let maximumPixelSize: Int
-    }
-
-    /// キャッシュ済みのプレビュー用1ページPDF
-    private struct PreviewPageCacheEntry {
-        let data: Data
-        let imagePixelSize: CGSize
-    }
-
-    /// キャッシュ済みの完成PDF
-    private struct ExportCacheEntry {
-        let key: PDFCompositionKey
-        let data: Data
-    }
+    /// 読み取り済みの画像寸法。previewQueue上でだけ読み書きする
+    private static var headerCache: [FileVersion: ImageHeader] = [:]
 
     // MARK: - 合成
 
     /// itemsの順番どおりに原寸品質で連結したPDFDocumentを生成する
     /// - Note: 重い処理なのでバックグラウンドスレッドから呼ぶこと
     static func compose(items: [SourceItem], imagePageMode: ImagePageMode = .original) -> PDFDocument {
-        compositionQueue.sync {
-            composeOnQueue(
-                items: items,
-                imagePageMode: imagePageMode,
-                imagePurpose: .fullQuality
-            ) ?? PDFDocument()
-        }
+        ExportEngine.shared
+            .layout(items: items, imagePageMode: imagePageMode, countsAccess: false)
+            .flatMap { PDFDocument(data: $0.joined()) } ?? PDFDocument()
     }
 
-    /// 画像だけを縮小したプレビュー用PDFDocumentを生成する
+    /// 画像を表示時に縮小して読み込むプレビュー用PDFDocumentを生成する
+    /// - Parameter previewImageObserver: 画像ページが描画されるたびに、使用した画素寸法を受け取る
     /// - Returns: キャンセルされた場合はnil
     static func composePreview(
         items: [SourceItem],
@@ -125,130 +81,94 @@ enum PDFComposer {
         previewImageObserver: ((_ pixelSize: CGSize) -> Void)? = nil,
         pageProgress: ((_ completedPages: Int, _ totalPages: Int) -> Void)? = nil
     ) -> PDFDocument? {
-        compositionQueue.sync {
+        previewQueue.sync {
             guard !cancellationToken.isCancelled else { return nil }
-            return composeOnQueue(
-                items: items,
-                imagePageMode: imagePageMode,
-                imagePurpose: .preview(maximumPixelSize: maximumPixelSize),
-                cancellationToken: cancellationToken,
-                previewImageObserver: previewImageObserver,
-                pageProgress: pageProgress
-            )
+            let headers = imageHeaders(for: items, cancellationToken: cancellationToken)
+            let document = PDFDocument()
+            var previousImagePage: PreviewImagePage?
+            var completedPages = 0
+            let totalPages = items.reduce(0) { $0 + $1.pageCount }
+
+            func advance(by count: Int) {
+                completedPages = min(completedPages + count, totalPages)
+                pageProgress?(completedPages, totalPages)
+            }
+
+            for (index, item) in items.enumerated() {
+                guard !cancellationToken.isCancelled else { return nil }
+                switch item.kind {
+                case .pdf:
+                    guard appendPages(
+                        of: item.url,
+                        kind: .pdf,
+                        expectedPageCount: item.pageCount,
+                        imagePageMode: imagePageMode,
+                        to: document,
+                        cancellationToken: cancellationToken,
+                        advance: advance
+                    ) else {
+                        return nil
+                    }
+                case .image:
+                    if let (version, header) = headers[index] {
+                        let page = PreviewImagePage(
+                            url: item.url,
+                            version: version,
+                            header: header,
+                            mode: imagePageMode,
+                            maximumPixelSize: maximumPixelSize,
+                            observer: previewImageObserver
+                        )
+                        previousImagePage?.setNextPage(page)
+                        previousImagePage = page
+                        document.insert(page, at: document.pageCount)
+                    }
+                    advance(by: 1)
+                }
+            }
+            return cancellationToken.isCancelled ? nil : document
         }
     }
 
-    /// compositionQueue上で実際の合成処理を行う
-    private static func composeOnQueue(
-        items: [SourceItem],
-        imagePageMode: ImagePageMode,
-        imagePurpose: ImagePurpose,
-        cancellationToken: PDFCompositionCancellationToken? = nil,
-        previewImageObserver: ((_ pixelSize: CGSize) -> Void)? = nil,
-        pageProgress: ((_ completedPages: Int, _ totalPages: Int) -> Void)? = nil
-    ) -> PDFDocument? {
-        let document = PDFDocument()
-        var insertIndex = 0
-        var completedPages = 0
-        let totalPages = items.reduce(0) { $0 + $1.pageCount }
-
-        func advance(by count: Int = 1) {
-            completedPages = min(completedPages + count, totalPages)
-            pageProgress?(completedPages, totalPages)
-        }
-
-        for item in items {
-            guard cancellationToken?.isCancelled != true else { return nil }
-
-            switch item.kind {
-            case .pdf:
-                guard let source = PDFDocument(url: item.url) else {
-                    advance(by: item.pageCount)
-                    continue
+    /// 画像の寸法だけを並列に読み取る
+    private static func imageHeaders(
+        for items: [SourceItem],
+        cancellationToken: PDFCompositionCancellationToken
+    ) -> [(FileVersion, ImageHeader)?] {
+        let known = headerCache
+        var headers = [(FileVersion, ImageHeader)?](repeating: nil, count: items.count)
+        headers.withUnsafeMutableBufferPointer { buffer in
+            let output = UncheckedBox(buffer)
+            DispatchQueue.concurrentPerform(iterations: items.count) { index in
+                guard items[index].kind == .image, !cancellationToken.isCancelled,
+                      let version = FileVersion(url: items[index].url) else {
+                    return
                 }
-                for pageIndex in 0..<source.pageCount {
-                    guard cancellationToken?.isCancelled != true else { return nil }
-                    if let page = source.page(at: pageIndex),
-                       let copied = page.copy() as? PDFPage {
-                        // 元ドキュメントに属するページはコピーしてから挿入する
-                        document.insert(copied, at: insertIndex)
-                        insertIndex += 1
-                    }
-                    advance()
-                }
-                if source.pageCount < item.pageCount {
-                    advance(by: item.pageCount - source.pageCount)
-                }
-
-            case .image:
-                let page: PDFPage?
-                switch imagePurpose {
-                case .fullQuality:
-                    page = fullQualityImagePage(for: item, mode: imagePageMode)
-                case let .preview(maximumPixelSize):
-                    page = previewImagePage(
-                        for: item,
-                        mode: imagePageMode,
-                        maximumPixelSize: maximumPixelSize,
-                        observer: previewImageObserver
-                    )
-                }
-
-                guard cancellationToken?.isCancelled != true else { return nil }
-                if let page {
-                    document.insert(page, at: insertIndex)
-                    insertIndex += 1
-                }
-                advance()
+                let header = known[version] ?? autoreleasepool { ImageHeader.read(url: items[index].url) }
+                output.value[index] = header.map { (version, $0) }
             }
         }
-
-        return document
+        for case let (version, header)? in headers { headerCache[version] = header }
+        return headers
     }
 
     // MARK: - 書き出し
 
-    /// プレビュー確定後に原寸品質の完成PDFを事前準備する
-    /// - Returns: キャッシュ済み、または新たにキャッシュできた場合はtrue
+    /// 原寸品質の完成PDFを事前準備する
+    /// - Returns: 準備済み、または新たに準備できた場合はtrue
     static func prepareExportCache(
         items: [SourceItem],
         imagePageMode: ImagePageMode = .original,
-        cancellationToken: PDFCompositionCancellationToken,
-        pageProgress: ((_ completedPages: Int, _ totalPages: Int) -> Void)? = nil
+        cancellationToken: PDFCompositionCancellationToken
     ) -> Bool {
-        compositionQueue.sync {
-            let key = PDFCompositionKey(items: items, imagePageMode: imagePageMode)
-            if exportCache?.key == key {
-                return true
-            }
-
-            let totalInputBytes = items.reduce(Int64(0)) {
-                $0 + Int64(max($1.fileSize, 0))
-            }
-            guard !items.isEmpty,
-                  totalInputBytes <= Int64(exportPreparationInputCostLimit),
-                  !cancellationToken.isCancelled,
-                  let document = composeOnQueue(
-                    items: items,
-                    imagePageMode: imagePageMode,
-                    imagePurpose: .fullQuality,
-                    cancellationToken: cancellationToken,
-                    pageProgress: pageProgress
-                  ),
-                  document.pageCount > 0,
-                  !cancellationToken.isCancelled,
-                  let data = document.dataRepresentation(),
-                  !cancellationToken.isCancelled,
-                  data.count <= exportCacheCostLimit else {
-                return false
-            }
-
-            exportCache = ExportCacheEntry(key: key, data: data)
-            return true
-        }
+        ExportEngine.shared.prepare(
+            items: items,
+            imagePageMode: imagePageMode,
+            cancellationToken: cancellationToken
+        )
     }
 
-    /// 合成したPDFを指定URLへ書き出す。同一内容なら直前の完成PDFを再利用する
+    /// 合成したPDFを指定URLへ書き出す。準備済みの部品があれば再利用する
     /// - Returns: 書き出しに成功したらtrue
     static func export(
         items: [SourceItem],
@@ -256,99 +176,93 @@ enum PDFComposer {
         to url: URL,
         progress: (@Sendable (PDFExportProgress) -> Void)? = nil
     ) -> Bool {
-        compositionQueue.sync {
-            let key = PDFCompositionKey(items: items, imagePageMode: imagePageMode)
-            let totalPages = items.reduce(0) { $0 + $1.pageCount }
-            progress?(.preparing(totalPages: totalPages))
+        let totalPages = items.reduce(0) { $0 + $1.pageCount }
+        progress?(.preparing(totalPages: totalPages))
 
-            if let cached = exportCache, cached.key == key {
-                exportCacheHits += 1
+        guard let layout = ExportEngine.shared.layout(
+            items: items,
+            imagePageMode: imagePageMode,
+            pageProgress: { completedPages, _ in
                 progress?(
                     PDFExportProgress(
-                        phase: .writing,
-                        completedPages: totalPages,
+                        phase: .composing,
+                        completedPages: completedPages,
                         totalPages: totalPages
                     )
                 )
-                return write(
-                    data: cached.data,
-                    to: url,
-                    totalPages: totalPages,
-                    progress: progress
-                )
             }
-
-            exportCacheMisses += 1
-            guard let document = composeOnQueue(
-                items: items,
-                imagePageMode: imagePageMode,
-                imagePurpose: .fullQuality,
-                pageProgress: { completedPages, _ in
-                    progress?(
-                        PDFExportProgress(
-                            phase: .composing,
-                            completedPages: completedPages,
-                            totalPages: totalPages
-                        )
-                    )
-                }
-            ), document.pageCount > 0 else {
-                return false
-            }
-
-            progress?(
-                PDFExportProgress(
-                    phase: .writing,
-                    completedPages: totalPages,
-                    totalPages: totalPages
-                )
-            )
-            guard let data = document.dataRepresentation() else { return false }
-
-            let success = write(
-                data: data,
-                to: url,
-                totalPages: totalPages,
-                progress: progress
-            )
-            if success {
-                if data.count <= exportCacheCostLimit {
-                    exportCache = ExportCacheEntry(key: key, data: data)
-                } else {
-                    exportCache = nil
-                }
-            }
-            return success
-        }
-    }
-
-    /// PDFデータをファイルへ安全に書き出す
-    private static func write(
-        data: Data,
-        to url: URL,
-        totalPages: Int,
-        progress: (@Sendable (PDFExportProgress) -> Void)?
-    ) -> Bool {
-        do {
-            try data.write(to: url, options: .atomic)
-            progress?(
-                PDFExportProgress(
-                    phase: .completed,
-                    completedPages: totalPages,
-                    totalPages: totalPages
-                )
-            )
-            return true
-        } catch {
+        ) else {
             return false
         }
+
+        progress?(PDFExportProgress(phase: .writing, completedPages: totalPages, totalPages: totalPages))
+        guard layout.write(to: url) else { return false }
+        progress?(PDFExportProgress(phase: .completed, completedPages: totalPages, totalPages: totalPages))
+        return true
+    }
+
+    // MARK: - PDFKitによる結合
+
+    /// すべてのファイルをPDFKitだけで結合する。高速な方式で扱えない場合に使う
+    static func composeWithPDFKit(items: [SourceItem], imagePageMode: ImagePageMode) -> PDFDocument? {
+        let document = PDFDocument()
+        for item in items {
+            _ = appendPages(
+                of: item.url,
+                kind: item.kind,
+                expectedPageCount: item.pageCount,
+                imagePageMode: imagePageMode,
+                to: document,
+                cancellationToken: nil,
+                advance: { _ in }
+            )
+        }
+        return document
+    }
+
+    /// 1ファイルのページをdocumentの末尾へ追加する
+    /// - Returns: キャンセルされた場合はfalse
+    static func appendPages(
+        of url: URL,
+        kind: SourceKind,
+        expectedPageCount: Int,
+        imagePageMode: ImagePageMode,
+        to document: PDFDocument,
+        cancellationToken: PDFCompositionCancellationToken?,
+        advance: (Int) -> Void
+    ) -> Bool {
+        switch kind {
+        case .pdf:
+            guard let source = PDFDocument(url: url) else {
+                advance(expectedPageCount)
+                return true
+            }
+            for pageIndex in 0..<source.pageCount {
+                guard cancellationToken?.isCancelled != true else { return false }
+                // 元ドキュメントに属するページはコピーしてから挿入する
+                if let copied = source.page(at: pageIndex)?.copy() as? PDFPage {
+                    document.insert(copied, at: document.pageCount)
+                }
+                advance(1)
+            }
+            if source.pageCount < expectedPageCount {
+                advance(expectedPageCount - source.pageCount)
+            }
+
+        case .image:
+            if let page = drawnImagePage(url: url, mode: imagePageMode) {
+                document.insert(page, at: document.pageCount)
+            }
+            advance(1)
+        }
+        return cancellationToken?.isCancelled != true
     }
 
     // MARK: - 画像ページ
 
-    /// 原寸品質の画像ページを生成する
-    private static func fullQualityImagePage(for item: SourceItem, mode: ImagePageMode) -> PDFPage? {
-        guard let image = NSImage(contentsOf: item.url) else { return nil }
+    /// 画像を描画して原寸品質のページを生成する
+    private static func drawnImagePage(url: URL, mode: ImagePageMode) -> PDFPage? {
+        guard let image = NSImage(contentsOf: url) else { return nil }
 
         var proposedRect = CGRect(origin: .zero, size: image.size)
         guard let cgImage = image.cgImage(
@@ -359,90 +273,19 @@ enum PDFComposer {
             return nil
         }
 
-        let pageSize: CGSize
-        let aspectFit: Bool
-        switch mode {
-        case .original:
-            pageSize = image.size
-            aspectFit = false
-        case .fitA4:
-            pageSize = a4PageSize
-            aspectFit = true
-        }
-
-        guard let data = renderedPageData(from: cgImage, pageSize: pageSize, aspectFit: aspectFit) else {
-            return nil
-        }
-        return page(from: data)
-    }
-
-    /// 縮小画像からプレビュー用ページを生成し、同一条件ならキャッシュを利用する
-    private static func previewImagePage(
-        for item: SourceItem,
-        mode: ImagePageMode,
-        maximumPixelSize: Int,
-        observer: ((_ pixelSize: CGSize) -> Void)?
-    ) -> PDFPage? {
-        let key = PreviewPageCacheKey(
-            url: item.url,
-            fileSize: item.fileSize,
-            modifiedAt: item.modifiedAt,
-            imagePageMode: mode,
-            maximumPixelSize: maximumPixelSize
+        let (pageSize, imageRect) = ImagePageGeometry.layout(
+            pointSize: image.size,
+            pixelSize: CGSize(width: cgImage.width, height: cgImage.height),
+            mode: mode
         )
-
-        if let cached = cachedPreviewPage(for: key) {
-            previewCacheHits += 1
-            observer?(cached.imagePixelSize)
-            return page(from: cached.data)
-        }
-
-        previewCacheMisses += 1
-        guard let imageSource = CGImageSourceCreateWithURL(item.url as CFURL, nil) else {
+        guard let data = renderedPageData(from: cgImage, pageSize: pageSize, imageRect: imageRect) else {
             return nil
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
-            imageSource,
-            0,
-            options as CFDictionary
-        ) else {
-            return nil
-        }
-
-        let imagePixelSize = CGSize(width: cgImage.width, height: cgImage.height)
-        let pageSize: CGSize
-        let aspectFit: Bool
-        switch mode {
-        case .original:
-            pageSize = NSImage(contentsOf: item.url)?.size ?? imagePixelSize
-            aspectFit = false
-        case .fitA4:
-            pageSize = a4PageSize
-            aspectFit = true
-        }
-
-        guard let data = renderedPageData(from: cgImage, pageSize: pageSize, aspectFit: aspectFit) else {
-            return nil
-        }
-
-        let entry = PreviewPageCacheEntry(data: data, imagePixelSize: imagePixelSize)
-        storePreviewPage(entry, for: key)
-        observer?(imagePixelSize)
         return page(from: data)
     }
 
     /// 指定したページサイズへ画像を描画し、1ページPDFのDataを生成する
-    private static func renderedPageData(
-        from image: CGImage,
-        pageSize: CGSize,
-        aspectFit: Bool
-    ) -> Data? {
+    private static func renderedPageData(from image: CGImage, pageSize: CGSize, imageRect: CGRect) -> Data? {
         guard pageSize.width > 0, pageSize.height > 0 else { return nil }
 
         var mediaBox = CGRect(origin: .zero, size: pageSize)
@@ -455,24 +298,8 @@ enum PDFComposer {
         context.beginPDFPage(nil)
         context.setFillColor(NSColor.white.cgColor)
         context.fill(mediaBox)
-
-        let drawRect: CGRect
-        if aspectFit {
-            let imageSize = CGSize(width: image.width, height: image.height)
-            let scale = min(mediaBox.width / imageSize.width, mediaBox.height / imageSize.height)
-            let fittedSize = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
-            drawRect = CGRect(
-                x: (mediaBox.width - fittedSize.width) / 2,
-                y: (mediaBox.height - fittedSize.height) / 2,
-                width: fittedSize.width,
-                height: fittedSize.height
-            )
-        } else {
-            drawRect = mediaBox
-        }
-
         context.interpolationQuality = .high
-        context.draw(image, in: drawRect)
+        context.draw(image, in: imageRect)
         context.endPDFPage()
         context.closePDF()
         return data as Data
@@ -487,75 +314,30 @@ enum PDFComposer {
         return sourcePage.copy() as? PDFPage
     }
 
-    private static let a4PageSize = CGSize(width: 595.28, height: 841.89)
-
     // MARK: - キャッシュ
-
-    /// プレビューキャッシュから取得し、LRU順を更新する
-    private static func cachedPreviewPage(for key: PreviewPageCacheKey) -> PreviewPageCacheEntry? {
-        guard let entry = previewPageCache[key] else { return nil }
-        previewCacheAccessOrder.removeAll { $0 == key }
-        previewCacheAccessOrder.append(key)
-        return entry
-    }
-
-    /// プレビューキャッシュへ保存し、上限を超えた古い項目を破棄する
-    private static func storePreviewPage(_ entry: PreviewPageCacheEntry, for key: PreviewPageCacheKey) {
-        if let existing = previewPageCache[key] {
-            previewCacheCost -= existing.data.count
-            previewCacheAccessOrder.removeAll { $0 == key }
-        }
-
-        previewPageCache[key] = entry
-        previewCacheAccessOrder.append(key)
-        previewCacheCost += entry.data.count
-
-        while previewCacheCost > previewCacheCostLimit,
-              let oldestKey = previewCacheAccessOrder.first {
-            previewCacheAccessOrder.removeFirst()
-            if let removed = previewPageCache.removeValue(forKey: oldestKey) {
-                previewCacheCost -= removed.data.count
-            }
-        }
-    }
 
     /// アプリ操作を止めずにキャッシュを破棄する
     static func clearCaches() {
-        compositionQueue.async {
-            clearCachesOnQueue(resetStatistics: false)
-        }
+        previewQueue.async { headerCache.removeAll() }
+        PreviewImageCache.shared.removeAll(resetStatistics: false)
+        ExportEngine.shared.clear()
     }
 
     /// テスト用にキャッシュと統計を同期的に初期化する
     static func resetCachesForTesting() {
-        compositionQueue.sync {
-            clearCachesOnQueue(resetStatistics: true)
-        }
+        PreviewImageCache.shared.removeAll(resetStatistics: true)
+        ExportEngine.shared.resetForTesting()
     }
 
     /// キャッシュ統計を取得する
     static func cacheStatistics() -> PDFComposerCacheStatistics {
-        compositionQueue.sync {
-            PDFComposerCacheStatistics(
-                previewHits: previewCacheHits,
-                previewMisses: previewCacheMisses,
-                exportHits: exportCacheHits,
-                exportMisses: exportCacheMisses
-            )
-        }
-    }
-
-    private static func clearCachesOnQueue(resetStatistics: Bool) {
-        previewPageCache.removeAll()
-        previewCacheAccessOrder.removeAll()
-        previewCacheCost = 0
-        exportCache = nil
-
-        if resetStatistics {
-            previewCacheHits = 0
-            previewCacheMisses = 0
-            exportCacheHits = 0
-            exportCacheMisses = 0
-        }
+        let preview = PreviewImageCache.shared.statistics
+        let export = ExportEngine.shared.statistics
+        return PDFComposerCacheStatistics(
+            previewHits: preview.hits,
+            previewMisses: preview.misses,
+            exportHits: export.hits,
+            exportMisses: export.misses
+        )
     }
 }
